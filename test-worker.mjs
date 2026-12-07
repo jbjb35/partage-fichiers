@@ -1,0 +1,24 @@
+import assert from 'node:assert/strict';
+import {webcrypto} from 'node:crypto';
+import worker from './worker.mjs';
+if(!globalThis.crypto)globalThis.crypto=webcrypto;
+const store=new Map();const env={UPLOAD_KEY:'test-secret',ALLOWED_ORIGIN:'https://test.github.io',FILES:{async put(k,b){if(store.has(k))return null;store.set(k,b);return {size:b.length};},async get(k){const b=store.get(k);return b?{body:b,size:b.length}:null;},async head(k){const b=store.get(k);return b?{size:b.length}:null;},async delete(k){store.delete(k);}}};
+const origin=env.ALLOWED_ORIGIN, root='https://test.workers.dev';
+const auth={Origin:origin,Authorization:'Bearer test-secret','Content-Type':'application/octet-stream'};
+const call=(path,init={})=>worker.fetch(new Request(root+path,init),env);
+const path='/api/upload?name='+encodeURIComponent('été #1.epub');
+assert.equal((await call(path,{method:'OPTIONS',headers:{Origin:origin}})).headers.get('Access-Control-Allow-Origin'),origin);
+assert.equal((await call(path,{method:'POST',headers:{...auth,Origin:'https://evil.example'},body:'test'})).status,403);
+assert.equal((await call(path,{method:'POST',body:'test'})).status,401);
+assert.equal((await call('/api/upload?name=a%2Fb',{method:'POST',headers:auth,body:'test'})).status,400);
+assert.equal((await call(path,{method:'POST',headers:auth,body:''})).status,413);
+assert.equal((await call(path,{method:'POST',headers:{...auth,'Content-Length':'25000001'},body:'test'})).status,413);
+const upload=await call(path,{method:'POST',headers:auth,body:'hello'});assert.equal(upload.status,201);const data=await upload.json();const p=new URL(data.url).pathname;assert.match(p,/^\/[A-Za-z0-9_-]{5}\//);assert.ok(p.endsWith('/%C3%A9t%C3%A9%20%231.epub'));
+const download=await call(p);assert.equal(download.status,200);assert.equal(await download.text(),'hello');assert.ok(download.headers.get('Content-Disposition').includes('filename*=UTF-8'));
+const head=await call(p,{method:'HEAD'});assert.equal(head.headers.get('Content-Length'),'5');assert.equal(await head.text(),'');
+const second=await (await call(path,{method:'POST',headers:auth,body:'other'})).json();assert.notEqual(second.url,data.url);
+assert.equal((await call('/api/file'+p,{method:'DELETE',headers:auth})).status,204);assert.equal((await call(p)).status,404);
+const legacy='/abcdefghijklmnop/ancien.txt';store.set(legacy.slice(1),new TextEncoder().encode('legacy'));assert.equal(await (await call(legacy)).text(),'legacy');assert.equal((await call('/api/file'+legacy,{method:'DELETE',headers:auth})).status,204);assert.equal((await call(legacy)).status,404);
+// Force one conflict to verify retry and preserve the original bytes.
+const put=env.FILES.put.bind(env.FILES);let attempts=0;env.FILES.put=async (...args)=>{if(++attempts===1)return null;return put(...args);};const retry=await call(path,{method:'POST',headers:auth,body:'retry'});assert.equal(retry.status,201);assert.equal(attempts,2);
+console.log('OK: 5-character links, legacy links, collision retry, CORS, authentication, invalid name, empty and oversized files, upload, download, HEAD, duplicate filename, revocation.');
